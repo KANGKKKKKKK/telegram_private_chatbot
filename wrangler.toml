@@ -1,6 +1,13 @@
-name = "telegram_private_chatbot"
+name = "telegram-private-chatbot"
 main = "worker.js"
 compatibility_date = "2024-11-30"
+keep_vars = true
+no_bundle = true
 
-# 注意：KV 命名空间 ID 每个用户都不一样，
-# 所以不能写死在这里。用户需要在 Cloudflare 后台手动绑定。
+# Retain the existing data namespace; runtime values remain in Cloudflare.
+[[kv_namespaces]]
+binding = "TOPIC_MAP"
+id = "326493737bec41758e0cc934c6fb0393"
+
+[secrets]
+required = ["BOT_TOKEN", "WEBHOOK_SECRET"]

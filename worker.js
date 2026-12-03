@@ -4,7 +4,7 @@
 const CONFIG = {
     VERIFY_ID_LENGTH: 12,
     VERIFY_EXPIRE_SECONDS: 300,         // 5分钟
-    VERIFIED_EXPIRE_SECONDS: 2592000,   // 30天
+    VERIFIED_EXPIRE_SECONDS: 2592000,   // 30天（已弃用：Eta 定制后验证永久有效）
     MEDIA_GROUP_EXPIRE_SECONDS: 60,
     MEDIA_GROUP_DELAY_MS: 3000,         // 3秒（从2秒增加）
     PENDING_MAX_MESSAGES: 10,           // 验证期间最多暂存的消息数
@@ -258,9 +258,9 @@ async function probeForumThread(env, expectedThreadId, { userId, reason, doubleC
 }
 
 async function resetUserVerificationAndRequireReverify(env, { userId, userKey, oldThreadId, pendingMsgId, reason }) {
-    // 清理旧映射与验证状态：用户需要重新做人机验证
-    await env.TOPIC_MAP.delete(`verified:${userId}`);
-    await env.TOPIC_MAP.put(`needs_verify:${userId}`, "1", { expirationTtl: CONFIG.NEEDS_REVERIFY_TTL_SECONDS });
+    // 【Eta 定制】话题丢失/失效时不再强制重新验证（验证只针对陌生人）：
+    // 仅清理旧映射，下一条消息会自动重建话题并继续转发；只有从未验证过的陌生人才补发验证。
+    await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
     await env.TOPIC_MAP.delete(`retry:${userId}`);
 
     if (userKey) {
@@ -273,14 +273,17 @@ async function resetUserVerificationAndRequireReverify(env, { userId, userKey, o
         threadHealthCache.delete(oldThreadId);
     }
 
-    Logger.info('verification_reset_due_to_topic_loss', {
+    Logger.info('topic_mapping_reset', {
         userId,
         oldThreadId,
         pendingMsgId,
         reason
     });
 
-    await sendVerificationChallenge(userId, env, pendingMsgId || null);
+    const stillVerified = await env.TOPIC_MAP.get(`verified:${userId}`);
+    if (!stillVerified) {
+        await sendVerificationChallenge(userId, env, pendingMsgId || null);
+    }
 }
 
 function parseAdminIdAllowlist(env) {
@@ -391,6 +394,12 @@ export default {
 
     if (request.method !== "POST") return new Response("OK");
 
+    // 【Eta 加固】可选：校验 Telegram webhook secret，防止伪造 update 打到 Worker
+    const whSecret = (env.WEBHOOK_SECRET || "").toString().trim();
+    if (whSecret && request.headers.get("x-telegram-bot-api-secret-token") !== whSecret) {
+        return new Response("Forbidden", { status: 403 });
+    }
+
     // 验证 Content-Type
     const contentType = request.headers.get("content-type") || "";
     if (!contentType.includes("application/json")) {
@@ -485,10 +494,22 @@ async function handlePrivateMessage(msg, env, ctx) {
   const verified = await env.TOPIC_MAP.get(`verified:${userId}`);
 
   if (!verified) {
-    const isStart = msg.text && msg.text.trim() === "/start";
-    const pendingMsgId = isStart ? null : msg.message_id;
-    await sendVerificationChallenge(userId, env, pendingMsgId);
-    return;
+    // 【Eta 定制】验证只针对陌生人：
+    // 如果该用户已有话题记录（老用户，可能是旧版 30 天过期导致 verified 丢失），
+    // 直接补写永久标记并放行，不再弹验证。
+    // 例外：管理员用 /reset 显式要求重新验证时，force_verify 标记存在，仍强制验证。
+    const forceVerify = await env.TOPIC_MAP.get(`force_verify:${userId}`);
+    const existingRec = forceVerify ? null : await safeGetJSON(env, key, null);
+    if (existingRec && existingRec.thread_id) {
+      await env.TOPIC_MAP.put(`verified:${userId}`, "1");
+      Logger.info('verify_skipped_existing_user', { userId });
+    } else {
+      if (forceVerify) await env.TOPIC_MAP.delete(`force_verify:${userId}`);
+      const isStart = msg.text && msg.text.trim() === "/start";
+      const pendingMsgId = isStart ? null : msg.message_id;
+      await sendVerificationChallenge(userId, env, pendingMsgId);
+      return;
+    }
   }
 
   await forwardToTopic(msg, userId, key, env, ctx);
@@ -764,8 +785,11 @@ async function handleAdminReply(msg, env, ctx) {
   }
 
   if (text === "/reset") {
+      // 【Eta 定制】验证只针对陌生人，因此 /reset 必须打 force_verify 标记，
+      // 否则用户下条消息会因已有话题记录被自动放行，导致 /reset 失效。
       await env.TOPIC_MAP.delete(`verified:${userId}`);
-      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证重置**", parse_mode: "Markdown" });
+      await env.TOPIC_MAP.put(`force_verify:${userId}`, "1", { expirationTtl: 600 });
+      await tgCall(env, "sendMessage", { chat_id: env.SUPERGROUP_ID, message_thread_id: threadId, text: "🔄 **验证已重置**\n该用户下次发消息需重新完成人机验证（10 分钟内有效）。", parse_mode: "Markdown" });
       return;
   }
 
@@ -972,8 +996,8 @@ async function handleCallbackQuery(query, env, ctx) {
                 selectedOption: state.options[selectedIndex]
             });
 
-            // 30天有效期 - 使用配置常量
-            await env.TOPIC_MAP.put(`verified:${userId}`, "1", { expirationTtl: CONFIG.VERIFIED_EXPIRE_SECONDS });
+            // 【Eta 定制】验证只针对陌生人：验证通过后永久有效，不再 30 天过期
+            await env.TOPIC_MAP.put(`verified:${userId}`, "1");
             await env.TOPIC_MAP.delete(`needs_verify:${userId}`);
 
             // 【修复 #1】清理所有相关挑战
